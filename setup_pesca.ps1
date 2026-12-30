@@ -1,12 +1,11 @@
 # ============================================================
 #  PROYECTO PESCA 2.0  -  Desarrollado por CUERVO 49 ;)
-#  Lanzador TODO-EN-UNO. Prepara el entorno (Python + librerias),
-#  abre el CLICKER automatico y arranca el DETECTOR (que abre la
-#  ventana de coordenadas). Un solo doble clic.
+#  Lanzador. Prepara el entorno (Python + librerias) y arranca el
+#  PROGRAMA UNIFICADO: deteccion + auto-lanzar + auto-clic + candado
+#  de movimiento, todo en un solo panel. Un solo doble clic.
 #
 #  Estructura:
-#    Programa 1 - Detector\   (detector_pesca.py + coordenada_cmd.py)
-#    Programa 2 - Clicker\    (clicker_auto.py)
+#    Programa 1 - Detector\   (detector_pesca.py = TODO EN UNO)
 # ============================================================
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -14,7 +13,6 @@ Set-Location $dir
 Write-Host "== PROYECTO PESCA 2.0 - TODO EN UNO (CUERVO 49) ==" -ForegroundColor Cyan
 
 $DETECTOR = Join-Path $dir "Programa 1 - Detector\detector_pesca.py"
-$CLICKER  = Join-Path $dir "Programa 2 - Clicker\clicker_auto.py"
 
 function Find-Python {
     foreach ($c in @("py -3.12", "py -3", "python", "python3")) {
@@ -63,10 +61,6 @@ if (-not (Test-Path "$dir\.venv\.deps_ok")) {
     if ($LASTEXITCODE -eq 0) { New-Item -ItemType File -Force "$dir\.venv\.deps_ok" | Out-Null }
 }
 
-# 1) Abrir el CLICKER (panel aparte, sin consola, en segundo plano)
-Write-Host "Abriendo el clicker automatico..." -ForegroundColor Green
-Start-Process -FilePath $vpyw -ArgumentList "`"$CLICKER`"" -WorkingDirectory (Split-Path $CLICKER)
-
-# 2) Arrancar el DETECTOR (abre la ventana de coordenadas). Esto bloquea.
-Write-Host "Arrancando el detector..." -ForegroundColor Green
+# Arrancar el PROGRAMA UNIFICADO (deteccion + auto-clic + candado). Esto bloquea.
+Write-Host "Arrancando PROYECTO PESCA (todo en uno)..." -ForegroundColor Green
 & $vpy "$DETECTOR"

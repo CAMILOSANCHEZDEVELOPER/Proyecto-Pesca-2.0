@@ -1,40 +1,34 @@
 # -*- coding: utf-8 -*-
 """
 ==========================================================
-   DETECTOR DE PESCA  -  "El ojo y el oido de la IA"
-   PROYECTO PESCA WOW
+   PROYECTO PESCA WOW  -  TODO EN UNO
    Desarrollado por CUERVO 49 ;)
 ==========================================================
-Demostracion pedagogica (supervisada) de percepcion multimodal.
+Un solo programa, un solo panel. Hace TODO:
 
-Con los graficos nuevos la mordida ya NO hace espuma visible: el anzuelo
-solo se hunde un poco. Por eso la senal fiable es el SONIDO del chapoteo.
-El programa combina dos sentidos y lanza el cebo solo:
+  OIDO (audio del sistema)    -> detecta CUANDO muerde el pez.
+  OJO  (vision de la boya)    -> localiza DONDE esta el cebo (sigue la boya roja).
+  AUTO-LANZAR (tecla 1)       -> lanza la cana sola.
+  AUTO-CLIC                   -> al morder, hace el clic sobre la boya por ti.
 
-  OIDO (audio del sistema)   -> detecta CUANDO muerde el pez (la alerta).
-  OJO  (vision, zona de agua)-> estima DONDE esta el anzuelo (la coordenada).
-  Tecla 1 (auto)             -> lanza el cebo.
-
-EL CLIC para sacar el pez lo das TU. Ese es el paso con destreza y por eso
-esto NO es un bot: el programa nunca mueve el mouse ni pesca solo.
+No toca el juego por dentro: solo lee pixeles/sonido y envia tecla 1 y clic.
 
 Requisitos en WoW (una sola vez, en el chat del juego):
   /console Sound_EnableSoundWhenGameIsInBG 1
-  /console maxFPSBk 60
   Sube el volumen de efectos del juego.
 
-Controles: botones en el panel (Iniciar / Detener / Reiniciar / Apagar) o
-teclas:  espacio=auto on/off  c=lanzar  w=aprender agua  r=zona  p=pausa
-         b=pitido  q/ESC=salir
+Controles (botones del panel o teclado):
+  espacio = auto-lanzar on/off     k = auto-clic on/off     c = lanzar ya
+  w = re-aprender agua    r = re-elegir zona
+  p = pausa    b = pitido    q/ESC = salir
 """
 
 import os
-import sys
 import csv
 import time
 import json
+import random
 import threading
-import subprocess
 import ctypes
 from ctypes import wintypes
 from collections import deque
@@ -62,20 +56,21 @@ AUTOR = "CUERVO 49 ;)"
 AQUI = os.path.dirname(os.path.abspath(__file__))
 ROI_FILE = os.path.join(AQUI, "roi.json")
 CSV_LOG = os.path.join(AQUI, "registro_pesca.csv")
-COORD_FILE = os.path.join(AQUI, "coordenada.txt")   # lo lee la ventana CMD aparte
-HIST_FILE = os.path.join(AQUI, "historial.csv")     # historico de periodos
-HORARIO_FILE = os.path.join(AQUI, "horario.txt")    # opcional: "08:00-10:00"
+HIST_FILE = os.path.join(AQUI, "historial.csv")
+HORARIO_FILE = os.path.join(AQUI, "horario.txt")
 TECLA_PESCA_VK = 0x31             # tecla "1"
 TECLA_PESCA_SCAN = 0x02
 TITULO_JUEGO = "World of Warcraft"
-ESPERA_TRAS_MORDIDA = 5.0        # seg que esperamos antes de relanzar (clic tuyo)
-DURACION_TIRADA = 31.0           # seg que dura una tirada; NUNCA se relanza antes
-                                 # de esto si no hubo mordida
+ESPERA_TRAS_MORDIDA = 5.0        # ventana de la mordida (hay que clicar dentro)
+DURACION_TIRADA = 31.0           # seg que dura una tirada sin mordida
 SORDO_TRAS_LANZAR = 2.5          # seg sin oir tras lanzar (el cebo tambien chapotea)
 MUESTRA_CADA = 0.2               # seg entre muestras del agua para el ojo
+ROJO_PX = 25                     # un pixel es "rojo de boya" si R-max(G,B) supera esto
+ROJO_MIN_PX = 4                  # minimo de pixeles rojos para aceptar el candidato
+RETARDO_CLIC = (0.6, 1.6)        # retardo HUMANO aleatorio antes del clic (seg)
 
 
-# ----------------------------------------------------- teclado / foco juego
+# ----------------------------------------------------- teclado / foco / clic
 def _traer_al_frente(hwnd):
     u = ctypes.windll.user32
     k = ctypes.windll.kernel32
@@ -103,9 +98,8 @@ def enfocar_juego():
 
 
 def lanzar_cebo():
-    """Enfoca el juego y pulsa la tecla de pescar (keybd_event: tecla virtual +
-    scancode, que SI lee WoW). Unica accion sobre el juego. Devuelve True solo
-    si el juego quedo al frente: asi nunca escribe la tecla en otro programa."""
+    """Enfoca el juego y pulsa la tecla de pescar. Devuelve True solo si el juego
+    quedo al frente, para nunca escribir la tecla en otro programa."""
     hwnd = enfocar_juego()
     if not hwnd:
         return False
@@ -117,6 +111,16 @@ def lanzar_cebo():
     time.sleep(0.08)
     u.keybd_event(TECLA_PESCA_VK, TECLA_PESCA_SCAN, 0x0002, 0)
     return True
+
+
+def dar_clic(x, y):
+    """Mueve el raton a (x, y) y da UN clic izquierdo. Pixeles reales (DPI-aware)."""
+    u = ctypes.windll.user32
+    u.SetCursorPos(int(x), int(y))
+    time.sleep(0.02)
+    u.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+    time.sleep(0.03)
+    u.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
 
 
 def zona_por_defecto():
@@ -198,11 +202,11 @@ class EscuchaMordida(threading.Thread):
         self.vivo = False
 
 
-# ------------------------------------------------- OJO: deteccion
+# ------------------------------------------------- OJO: deteccion de la boya
 def detectar_anzuelo(antes, despues, cfg):
-    """Busca lo NUEVO que aparecio en el agua despues de lanzar. 'antes' da el
-    rango normal de cada pixel (olas incluidas); lo que se sale de ese rango de
-    forma sostenida es el anzuelo. Devuelve (centro, caja) o (None, None)."""
+    """Busca la BOYA ROJA que aparecio en el agua tras lanzar. 'antes' da el rango
+    normal de cada pixel (olas incluidas); lo nuevo y ROJO es el cebo. Devuelve
+    (centro_del_cuerpo_rojo, caja) o (None, None)."""
     lo = np.min(antes, axis=0).astype(np.int16)
     hi = np.max(antes, axis=0).astype(np.int16)
     act = np.median(np.stack(despues), axis=0).astype(np.int16)
@@ -221,66 +225,26 @@ def detectar_anzuelo(antes, despues, cfg):
             continue                      # pegado al borde: no es el anzuelo
         if max(w, h) / max(1, min(w, h)) > 5.0:
             continue
-        score = float(dif[y:y + h, x:x + w].sum())
+        # mss entrega BGR (R=canal 2). El agua da rojez ~0; la boya, decenas.
+        caja = act[y:y + h, x:x + w]
+        roj = np.clip(caja[..., 2] - np.maximum(caja[..., 1], caja[..., 0]), 0, None)
+        mask_roj = roj > ROJO_PX
+        rojos = int(mask_roj.sum())
+        if rojos < ROJO_MIN_PX:
+            continue                      # sin rojo = ondas/reflejos, NO el cebo
+        score = float(dif[y:y + h, x:x + w].sum()) * (1.0 + rojos * 0.1)
         if score > mscore:
-            mscore, mejor = score, ((x + w // 2, y + h // 2), (x, y, w, h))
+            # centro = centroide de los PIXELES ROJOS (cuerpo de la boya), no el
+            # centro del blob (incluye la antena oscura y desviaba el clic ~30 px).
+            ys, xs = np.nonzero(mask_roj)
+            cx, cy = x + int(round(xs.mean())), y + int(round(ys.mean()))
+            mscore, mejor = score, ((cx, cy), (x, y, w, h))
     return mejor
 
 
-# ------------------------------------------------- PANEL con botones
-BOTONES = [
-    ("INICIAR",  (20, 20, 180, 72),  (60, 170, 60)),
-    ("DETENER",  (195, 20, 355, 72), (60, 60, 200)),
-    ("REINICIAR", (370, 20, 530, 72), (190, 140, 40)),
-    ("APAGAR",   (545, 20, 700, 72), (40, 40, 40)),
-]
-PANEL = "Panel - PROYECTO PESCA WOW"
-estado_panel = {"accion": None}
-
-
-def mouse_panel(ev, x, y, flags, param):
-    if ev == cv2.EVENT_LBUTTONDOWN:
-        for nombre, (x0, y0, x1, y1), _ in BOTONES:
-            if x0 <= x <= x1 and y0 <= y <= y1:
-                estado_panel["accion"] = nombre
-
-
-def dibujar_panel(activo, auto, beep_on, oido_ok, banda, umbral):
-    img = np.full((165, 720, 3), 30, np.uint8)
-    for nombre, (x0, y0, x1, y1), col in BOTONES:
-        cv2.rectangle(img, (x0, y0), (x1, y1), col, -1)
-        cv2.rectangle(img, (x0, y0), (x1, y1), (230, 230, 230), 1)
-        cv2.putText(img, nombre, (x0 + 12, y0 + 32),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    est = "ACTIVO" if activo else "DETENIDO"
-    colest = (60, 220, 60) if activo else (60, 60, 220)
-    cv2.putText(img, f"Estado: {est}   auto-lanzar: {'ON' if auto else 'OFF'}"
-                f"   pitido: {'ON' if beep_on else 'OFF'}   "
-                f"oido: {'ON' if oido_ok else 'OFF'}",
-                (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, colest, 1)
-    # medidor de sonido
-    cv2.putText(img, "sonido", (20, 128), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                (255, 180, 0), 1)
-    niv = min(1.0, banda / 3.0)
-    cv2.rectangle(img, (90, 118), (90 + int(400 * niv), 130), (255, 180, 0), -1)
-    ux = 90 + int(400 * min(1.0, umbral / 3.0))
-    cv2.line(img, (ux, 114), (ux, 134), (0, 0, 255), 2)
-    cv2.putText(img, f"Desarrollado por {AUTOR}", (20, 155),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 1)
-    return img
-
-
-def gtp(win, name, default):
-    """getTrackbarPos seguro (si cerraron la ventana, devuelve default)."""
-    try:
-        return cv2.getTrackbarPos(name, win)
-    except Exception:
-        return default
-
-
-def confirmar_estable(buf, radio=20, minimo=4):
-    """Devuelve la coordenada SOLO si las ultimas detecciones estan juntas
-    (el anzuelo real se queda quieto; el ruido del agua salta de sitio)."""
+def confirmar_estable(buf, radio=18, minimo=3):
+    """Coordenada SOLO si las ultimas detecciones estan juntas (la boya se queda
+    quieta; el ruido del agua salta de sitio)."""
     pts = [p for p in buf if p is not None]
     if len(pts) < minimo:
         return None
@@ -292,9 +256,68 @@ def confirmar_estable(buf, radio=20, minimo=4):
     return None
 
 
+# ------------------------------------------------- PANEL (interfaz unica)
+PANEL = "PROYECTO PESCA WOW - Panel"
+BTN = {
+    "INICIAR":   (16, 16, 180, 62),
+    "DETENER":   (190, 16, 354, 62),
+    "REINICIAR": (364, 16, 528, 62),
+    "APAGAR":    (538, 16, 704, 62),
+    "AUTO-CLIC": (16, 72, 300, 118),
+    "LANZAR YA": (320, 72, 704, 118),
+}
+COL_FIJO = {"INICIAR": (60, 170, 60), "DETENER": (60, 60, 200),
+            "REINICIAR": (190, 140, 40), "APAGAR": (40, 40, 40),
+            "LANZAR YA": (150, 100, 40)}
+estado_panel = {"accion": None}
+
+
+def mouse_panel(ev, x, y, flags, param):
+    if ev == cv2.EVENT_LBUTTONDOWN:
+        for nombre, (x0, y0, x1, y1) in BTN.items():
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                estado_panel["accion"] = nombre
+
+
+def dibujar_panel(st):
+    img = np.full((210, 720, 3), 30, np.uint8)
+    for nombre, (x0, y0, x1, y1) in BTN.items():
+        if nombre == "AUTO-CLIC":
+            col = (60, 170, 60) if st["auto_clic"] else (70, 70, 70)
+            etq = "AUTO-CLIC ON" if st["auto_clic"] else "AUTO-CLIC OFF"
+        else:
+            col, etq = COL_FIJO[nombre], nombre
+        cv2.rectangle(img, (x0, y0), (x1, y1), col, -1)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (230, 230, 230), 1)
+        cv2.putText(img, etq, (x0 + 10, (y0 + y1) // 2 + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
+    est = "ACTIVO" if st["activo"] else "DETENIDO"
+    colest = (60, 220, 60) if st["activo"] else (60, 60, 220)
+    cv2.putText(img, f"Estado: {est}   auto-lanzar: {'ON' if st['auto'] else 'OFF'}"
+                f"   oido: {'ON' if st['oido'] else 'OFF'}   clics: {st['clics']}",
+                (16, 142), cv2.FONT_HERSHEY_SIMPLEX, 0.48, colest, 1)
+    cv2.putText(img, st["linea"], (16, 162),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 215, 255), 1)
+    # medidor de sonido
+    cv2.putText(img, "sonido", (16, 188), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                (255, 180, 0), 1)
+    niv = min(1.0, st["banda"] / 3.0)
+    cv2.rectangle(img, (86, 178), (86 + int(400 * niv), 190), (255, 180, 0), -1)
+    ux = 86 + int(400 * min(1.0, st["umbral"] / 3.0))
+    cv2.line(img, (ux, 174), (ux, 194), (0, 0, 255), 2)
+    cv2.putText(img, f"{AUTOR}", (560, 204), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                (0, 215, 255), 1)
+    return img
+
+
+def gtp(win, name, default):
+    try:
+        return cv2.getTrackbarPos(name, win)
+    except Exception:
+        return default
+
+
 def en_horario():
-    """True si NO hay horario, o si la hora actual cae dentro del horario
-    'HH:MM-HH:MM' escrito en horario.txt."""
     try:
         txt = open(HORARIO_FILE, encoding="utf-8").read().strip()
         a, b = (s.strip() for s in txt.split("-"))
@@ -304,7 +327,6 @@ def en_horario():
 
 
 def cargar_historico():
-    """Devuelve (total_lanzamientos, numero_de_sesiones) del historial.csv."""
     total = sesiones = 0
     try:
         with open(HIST_FILE, newline="", encoding="utf-8") as f:
@@ -317,9 +339,19 @@ def cargar_historico():
 
 
 def main():
+    # pixeles reales para el clic (igual escala que la vision)
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
     print(__doc__)
     if not HAS_AUDIO:
         print("[!] Falta 'soundcard'. Solo ira la vision.")
+
     sct = mss.mss()
     mon = sct.monitors[0]
 
@@ -359,44 +391,33 @@ def main():
     oido = EscuchaMordida()
     oido.start()
 
-    # Ventana de coordenadas aparte. conhost = consola clasica propia, para poder
-    # dejarla siempre visible encima del juego (Windows Terminal no lo permite).
-    cmd_proc, cmd_t = None, 0.0
-
-    def abrir_ventana_coordenadas():
-        nonlocal cmd_proc, cmd_t
-        cmd_t = time.time()
-        try:
-            cmd_proc = subprocess.Popen(
-                ["conhost.exe", sys.executable, os.path.join(AQUI, "coordenada_cmd.py")],
-                creationflags=subprocess.CREATE_NEW_CONSOLE)
-        except Exception as e:
-            print("[coord] no pude abrir la ventana de coordenadas:", e)
-
-    abrir_ventana_coordenadas()
-
     activo = True
     AUTOCAST = True
+    auto_clic = True
     estado, t_estado = "lanzar", time.time()
     coord = None
     alerta_hasta = 0.0
     muestra_t = 0.0
-    antes = deque(maxlen=20)            # agua sin anzuelo (4 s)
-    despues = deque(maxlen=6)           # agua tras lanzar (1.2 s)
+    antes = deque(maxlen=20)
+    despues = deque(maxlen=6)
     aviso = ""
     beep_on = True
     pausado = False
 
-    # --- contadores e historico de periodos ---
-    estables = deque(maxlen=6)          # ultimas detecciones (para exigir estabilidad)
-    lanz_sesion = 0                     # lanzamientos del periodo actual
+    # auto-clic
+    clic_pending = False
+    clic_at = 0.0
+    clic_xy = None
+    clics = 0
+
+    estables = deque(maxlen=8)
+    lanz_sesion = 0
     total_hist, sesiones_hist = cargar_historico()
     periodo = {"inicio": None}
 
     def abrir_periodo():
         if periodo["inicio"] is None:
             periodo["inicio"] = datetime.now()
-            print("[periodo] iniciado")
 
     def cerrar_periodo():
         nonlocal lanz_sesion, total_hist, sesiones_hist
@@ -413,18 +434,12 @@ def main():
                         str(fin - periodo["inicio"]).split(".")[0], lanz_sesion])
         total_hist += lanz_sesion
         sesiones_hist += 1
-        print(f"[periodo] cerrado: {lanz_sesion} lanzamientos")
         periodo["inicio"] = None
         lanz_sesion = 0
 
     abrir_periodo()
 
     while True:
-        # si se cierra la ventana de coordenadas, se vuelve a abrir
-        if (cmd_proc is None or cmd_proc.poll() is not None) and time.time() - cmd_t > 3:
-            abrir_ventana_coordenadas()
-
-        # --- botones ---
         acc = estado_panel["accion"]
         estado_panel["accion"] = None
         if acc == "INICIAR":
@@ -432,12 +447,18 @@ def main():
             abrir_periodo()
         elif acc == "DETENER":
             activo = False
+            clic_pending = False
             cerrar_periodo()
         elif acc == "REINICIAR":
-            coord = None
-            estado, t_estado = "lanzar", time.time()
-            activo = True
+            coord, estado, t_estado, activo = None, "lanzar", time.time(), True
             abrir_periodo()
+        elif acc == "AUTO-CLIC":
+            auto_clic = not auto_clic
+        elif acc == "LANZAR YA":
+            if lanzar_cebo():
+                lanz_sesion += 1
+                estado, t_estado, coord = "esperar", time.time(), None
+                estables.clear(); despues.clear()
         elif acc == "APAGAR":
             break
 
@@ -450,7 +471,6 @@ def main():
             frame = np.array(sct.grab(bbox))[:, :, :3]
             vista = frame.copy()
             ahora = time.time()
-
             permitido = activo and en_horario()
 
             muestra = ahora - muestra_t >= MUESTRA_CADA
@@ -458,7 +478,6 @@ def main():
                 muestra_t = ahora
 
             if estado == "lanzar":
-                # aprende como se ve el agua SIN anzuelo antes de lanzar
                 if muestra:
                     antes.append(frame.copy())
                 if permitido and len(antes) >= 12 and ahora >= t_estado:
@@ -466,61 +485,69 @@ def main():
                         aviso = ""
                         if AUTOCAST:
                             lanz_sesion += 1
-                            print(f"[1] cebo lanzado (auto)  #{lanz_sesion}")
                         estado, t_estado, coord = "esperar", time.time(), None
-                        estables.clear()
-                        despues.clear()
+                        estables.clear(); despues.clear()
                     else:
                         aviso = "sin_juego"
-                        t_estado = ahora + 5      # reintenta en 5 s
+                        t_estado = ahora + 5
 
             elif estado == "esperar":
                 pasado = ahora - t_estado
-                # OJO: una vez confirmado, el anzuelo ya no se mueve en la tirada
-                if coord is None and muestra and pasado > 2.0 and len(antes) >= 12:
+                # SIGUE la boya en tiempo real (deriva con el agua): la coordenada
+                # se actualiza cada muestra para que el clic caiga donde ESTA.
+                if muestra and pasado > 2.0 and len(antes) >= 12:
                     despues.append(frame.copy())
                     if len(despues) == despues.maxlen:
                         center, caja = detectar_anzuelo(antes, despues, cfg)
                         estables.append(center)
                         firme = confirmar_estable(estables)
                         if firme is not None:
-                            coord = (bbox["left"] + firme[0], bbox["top"] + firme[1])
-                            registrar("cebo_cayo", *coord)
-                            print(f"[ojo] anzuelo estable en {coord}")
+                            nueva = (bbox["left"] + firme[0], bbox["top"] + firme[1])
+                            if coord is None:
+                                registrar("cebo_cayo", *nueva)
+                            coord = nueva
 
-                # OIDO: mordida
                 if activo and oido.mordida_t > t_estado + SORDO_TRAS_LANZAR:
                     estado, t_estado = "mordida", ahora
                     alerta_hasta = ahora + ESPERA_TRAS_MORDIDA
                     beep_async(beep_on)
                     registrar("mordida", *(coord or ("", "")))
-                    print("[OIDO] MORDIDA -> tu clic")
+                    print("[OIDO] MORDIDA")
+                    # programa el AUTO-CLIC con retardo humano, sobre la boya
+                    if auto_clic and coord is not None:
+                        clic_pending = True
+                        clic_xy = coord
+                        clic_at = ahora + random.uniform(*RETARDO_CLIC)
                 elif pasado > DURACION_TIRADA:
-                    # se acabo la tirada sin mordida: recien ahora se relanza
                     estado, t_estado, coord = "lanzar", ahora, None
                     antes.clear()
 
             elif estado == "mordida" and ahora > alerta_hasta:
                 estado, t_estado, coord = "lanzar", ahora, None
+                clic_pending = False
                 antes.clear()
 
-            # dibujo
+            # --- ejecutar el auto-clic pendiente ---
+            if clic_pending and time.time() >= clic_at:
+                dar_clic(*clic_xy)
+                clics += 1
+                clic_pending = False
+                print(f"[clic] {clic_xy}  (#{clics})")
+
+            # --- dibujo del ojo ---
             if coord is not None:
                 cv2.circle(vista, (coord[0] - bbox["left"], coord[1] - bbox["top"]),
                            14, (0, 230, 0), 2)
-                cv2.putText(vista, f"cebo: {coord}  (clic tuyo)", (8, 22),
+                cv2.putText(vista, f"cebo: {coord}", (8, 22),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 230, 0), 1)
             else:
-                cv2.putText(vista, "buscando anzuelo...", (8, 22),
+                cv2.putText(vista, "buscando boya...", (8, 22),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
             if ahora < alerta_hasta:
                 if int(ahora * 6) % 2 == 0:
                     cv2.rectangle(vista, (2, 2), (vista.shape[1] - 2,
                                   vista.shape[0] - 2), (0, 0, 255), 8)
-                msg = "MORDIDA! HAZ CLIC"
-                if coord:
-                    msg += f" en {coord}"
-                cv2.putText(vista, msg, (8, vista.shape[0] - 14),
+                cv2.putText(vista, "MORDIDA!", (8, vista.shape[0] - 14),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             cv2.putText(vista, f"PROYECTO PESCA WOW - {AUTOR}", (8, vista.shape[0] - 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 215, 255), 1)
@@ -529,44 +556,25 @@ def main():
             except Exception:
                 pass
 
-            # --- escribir estado para la ventana CMD aparte (JSON) ---
-            if ahora < alerta_hasta:
-                est_cmd = "mordida"
-            elif not activo:
-                est_cmd = "detenido"
-            elif not en_horario():
-                est_cmd = "fuera_horario"
-            elif aviso:
-                est_cmd = aviso
-            elif estado == "lanzar":
-                est_cmd = "preparando"
-            elif coord is not None:
-                est_cmd = "anzuelo"
-            else:
-                est_cmd = "buscando"
-            datos_cmd = {
-                "estado": est_cmd,
-                "hay_xy": coord is not None,
-                "restan": (max(0, int(DURACION_TIRADA - (ahora - t_estado)))
-                           if estado == "esperar" else 0),
-                "x": coord[0] if coord else 0,
-                "y": coord[1] if coord else 0,
-                "lanz_sesion": lanz_sesion,
-                "total": total_hist + lanz_sesion,
-                "sesiones": sesiones_hist + (1 if periodo["inicio"] else 0),
-            }
-            try:
-                # escribe aparte y reemplaza: la otra ventana nunca lee a medias
-                with open(COORD_FILE + ".tmp", "w", encoding="utf-8") as fc:
-                    json.dump(datos_cmd, fc)
-                os.replace(COORD_FILE + ".tmp", COORD_FILE)
-            except Exception:
-                pass
+        # --- linea de estado para el panel ---
+        if not activo:
+            linea = "DETENIDO - pulsa INICIAR"
+        elif aviso == "sin_juego":
+            linea = "No encuentro WoW al frente (abrelo)"
+        elif estado == "mordida":
+            linea = f">>> MORDIDA  clic en {coord}" if coord else ">>> MORDIDA"
+        elif estado == "lanzar":
+            linea = "Preparando lanzamiento..."
+        elif coord is not None:
+            linea = f"Cebo en {coord}  (esperando mordida)"
+        else:
+            linea = "Buscando la boya..."
 
-        # panel
+        st = {"activo": activo, "auto": AUTOCAST, "auto_clic": auto_clic,
+              "oido": oido.ok, "clics": clics, "banda": oido.band,
+              "umbral": oido.umbral, "linea": linea}
         try:
-            cv2.imshow(PANEL, dibujar_panel(activo, AUTOCAST, beep_on,
-                                            oido.ok, oido.band, oido.umbral))
+            cv2.imshow(PANEL, dibujar_panel(st))
         except Exception:
             pass
 
@@ -575,24 +583,22 @@ def main():
             break
         elif t == ord(' '):
             AUTOCAST = not AUTOCAST
+        elif t == ord('k'):
+            auto_clic = not auto_clic
         elif t == ord('c'):
             if lanzar_cebo():
                 lanz_sesion += 1
                 estado, t_estado, coord = "esperar", time.time(), None
-                estables.clear()
-                despues.clear()
+                estables.clear(); despues.clear()
         elif t == ord('w'):
             antes.clear()
-            print("[w] vuelvo a aprender el agua")
         elif t == ord('r'):
             nueva = elegir_zona(sct, mon)
             if nueva:
                 bbox = nueva
                 with open(ROI_FILE, "w") as f:
                     json.dump(bbox, f)
-                antes.clear()
-                despues.clear()
-                estables.clear()
+                antes.clear(); despues.clear(); estables.clear()
                 estado, t_estado, coord = "lanzar", time.time(), None
         elif t == ord('p'):
             pausado = not pausado
@@ -601,19 +607,13 @@ def main():
 
     cerrar_periodo()
     oido.parar()
-    try:
-        if cmd_proc:
-            cmd_proc.terminate()
-    except Exception:
-        pass
     cv2.destroyAllWindows()
     print("Fin.  -  PROYECTO PESCA WOW por", AUTOR)
 
 
 if __name__ == "__main__":
-    # una sola copia a la vez: dos detectores lanzarian el cebo el doble
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "ProyectoPescaWow")
     if ctypes.windll.kernel32.GetLastError() == 183:
-        print("El detector ya esta abierto.")
+        print("El programa ya esta abierto.")
     else:
         main()
