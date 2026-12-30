@@ -17,9 +17,14 @@ Requisitos en WoW (una sola vez, en el chat del juego):
   /console Sound_EnableSoundWhenGameIsInBG 1
   Sube el volumen de efectos del juego.
 
+Ademas:
+  - CERRAR Edge: cada 3 s cierra Microsoft Edge si esta abierto.
+  - El panel y la ventana del OJO quedan SIEMPRE encima y a la izquierda,
+    para dejar ver el juego al lado.
+
 Controles (botones del panel o teclado):
   espacio = auto-lanzar on/off     k = auto-clic on/off     c = lanzar ya
-  w = re-aprender agua    r = re-elegir zona
+  e = cerrar Edge on/off    w = re-aprender agua    r = re-elegir zona
   p = pausa    b = pitido    q/ESC = salir
 """
 
@@ -29,6 +34,7 @@ import time
 import json
 import random
 import threading
+import subprocess
 import ctypes
 from ctypes import wintypes
 from collections import deque
@@ -157,6 +163,50 @@ def beep_async(on):
         threading.Thread(target=lambda: winsound.Beep(1150, 200), daemon=True).start()
 
 
+def poner_encima(titulo):
+    """Mantiene una ventana de OpenCV SIEMPRE por encima del juego (sin moverla).
+    Los tipos se declaran para que HWND_TOPMOST (-1) no se trunque en 64 bits."""
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = wintypes.HWND
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               wintypes.UINT]
+    hwnd = u.FindWindowW(None, titulo)
+    if hwnd:
+        HWND_TOPMOST = wintypes.HWND(-1)
+        # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+
+# ----------------------------------------------- cierra Microsoft Edge
+class CierraEdge(threading.Thread):
+    """Cada 3 s cierra Microsoft Edge si esta abierto. Uso pensado: lo dejas
+    abierto, cierras AnyDesk y un par de segundos despues este hilo lo cierra
+    por ti. Edge corre en integridad normal, asi que NO necesita permisos de
+    administrador. Se enciende/apaga con el boton 'CERRAR Edge' o la tecla 'e'."""
+    _NOWIN = 0x08000000   # CREATE_NO_WINDOW: sin consola parpadeante bajo pythonw
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.vivo = True
+        self.on = True
+
+    def run(self):
+        while self.vivo:
+            if self.on:
+                try:
+                    subprocess.run(["taskkill", "/IM", "msedge.exe", "/F", "/T"],
+                                   creationflags=self._NOWIN,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+            time.sleep(3.0)
+
+    def parar(self):
+        self.vivo = False
+
+
 # ------------------------------------------------- OIDO: hilo de audio
 class EscuchaMordida(threading.Thread):
     def __init__(self):
@@ -265,6 +315,7 @@ BTN = {
     "APAGAR":    (538, 16, 704, 62),
     "AUTO-CLIC": (16, 72, 300, 118),
     "LANZAR YA": (320, 72, 704, 118),
+    "CERRAR-EDGE": (16, 128, 360, 174),
 }
 COL_FIJO = {"INICIAR": (60, 170, 60), "DETENER": (60, 60, 200),
             "REINICIAR": (190, 140, 40), "APAGAR": (40, 40, 40),
@@ -280,11 +331,15 @@ def mouse_panel(ev, x, y, flags, param):
 
 
 def dibujar_panel(st):
-    img = np.full((210, 720, 3), 30, np.uint8)
+    img = np.full((262, 720, 3), 30, np.uint8)
     for nombre, (x0, y0, x1, y1) in BTN.items():
         if nombre == "AUTO-CLIC":
             col = (60, 170, 60) if st["auto_clic"] else (70, 70, 70)
             etq = "AUTO-CLIC ON" if st["auto_clic"] else "AUTO-CLIC OFF"
+        elif nombre == "CERRAR-EDGE":
+            col = (60, 170, 60) if st["cerrar_edge"] else (70, 70, 70)
+            etq = ("CERRAR Edge: ON" if st["cerrar_edge"]
+                   else "CERRAR Edge: OFF")
         else:
             col, etq = COL_FIJO[nombre], nombre
         cv2.rectangle(img, (x0, y0), (x1, y1), col, -1)
@@ -295,17 +350,17 @@ def dibujar_panel(st):
     colest = (60, 220, 60) if st["activo"] else (60, 60, 220)
     cv2.putText(img, f"Estado: {est}   auto-lanzar: {'ON' if st['auto'] else 'OFF'}"
                 f"   oido: {'ON' if st['oido'] else 'OFF'}   clics: {st['clics']}",
-                (16, 142), cv2.FONT_HERSHEY_SIMPLEX, 0.48, colest, 1)
-    cv2.putText(img, st["linea"], (16, 162),
+                (16, 198), cv2.FONT_HERSHEY_SIMPLEX, 0.48, colest, 1)
+    cv2.putText(img, st["linea"], (16, 218),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 215, 255), 1)
     # medidor de sonido
-    cv2.putText(img, "sonido", (16, 188), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+    cv2.putText(img, "sonido", (16, 244), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
                 (255, 180, 0), 1)
     niv = min(1.0, st["banda"] / 3.0)
-    cv2.rectangle(img, (86, 178), (86 + int(400 * niv), 190), (255, 180, 0), -1)
+    cv2.rectangle(img, (86, 234), (86 + int(400 * niv), 246), (255, 180, 0), -1)
     ux = 86 + int(400 * min(1.0, st["umbral"] / 3.0))
-    cv2.line(img, (ux, 174), (ux, 194), (0, 0, 255), 2)
-    cv2.putText(img, f"{AUTOR}", (560, 204), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+    cv2.line(img, (ux, 230), (ux, 250), (0, 0, 255), 2)
+    cv2.putText(img, f"{AUTOR}", (560, 256), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                 (0, 215, 255), 1)
     return img
 
@@ -379,6 +434,10 @@ def main():
     cv2.createTrackbar("Area min", PANEL, 40, 400, lambda v: None)
     cv2.createTrackbar("Area max", PANEL, 4000, 4000, lambda v: None)
     cv2.namedWindow("Ojo+Oido de la IA - Pesca", cv2.WINDOW_NORMAL)
+    # ventanas a la IZQUIERDA (panel arriba, ojo debajo) para dejar ver el juego
+    cv2.moveWindow(PANEL, 0, 0)
+    cv2.moveWindow("Ojo+Oido de la IA - Pesca", 0, 274)
+    top_t = 0.0
 
     if not os.path.exists(CSV_LOG):
         csv.writer(open(CSV_LOG, "w", newline="", encoding="utf-8")).writerow(
@@ -390,6 +449,8 @@ def main():
 
     oido = EscuchaMordida()
     oido.start()
+    cierra_edge = CierraEdge()      # cierra Microsoft Edge cada 3 s
+    cierra_edge.start()
 
     activo = True
     AUTOCAST = True
@@ -454,6 +515,8 @@ def main():
             abrir_periodo()
         elif acc == "AUTO-CLIC":
             auto_clic = not auto_clic
+        elif acc == "CERRAR-EDGE":
+            cierra_edge.on = not cierra_edge.on
         elif acc == "LANZAR YA":
             if lanzar_cebo():
                 lanz_sesion += 1
@@ -572,11 +635,17 @@ def main():
 
         st = {"activo": activo, "auto": AUTOCAST, "auto_clic": auto_clic,
               "oido": oido.ok, "clics": clics, "banda": oido.band,
-              "umbral": oido.umbral, "linea": linea}
+              "umbral": oido.umbral, "linea": linea, "cerrar_edge": cierra_edge.on}
         try:
             cv2.imshow(PANEL, dibujar_panel(st))
         except Exception:
             pass
+
+        # mantener ambas ventanas SIEMPRE encima del juego (cada 3 s basta)
+        if time.time() - top_t > 3.0:
+            poner_encima(PANEL)
+            poner_encima("Ojo+Oido de la IA - Pesca")
+            top_t = time.time()
 
         t = cv2.waitKey(1) & 0xFF
         if t in (ord('q'), 27):
@@ -585,6 +654,8 @@ def main():
             AUTOCAST = not AUTOCAST
         elif t == ord('k'):
             auto_clic = not auto_clic
+        elif t == ord('e'):
+            cierra_edge.on = not cierra_edge.on
         elif t == ord('c'):
             if lanzar_cebo():
                 lanz_sesion += 1
@@ -607,6 +678,7 @@ def main():
 
     cerrar_periodo()
     oido.parar()
+    cierra_edge.parar()
     cv2.destroyAllWindows()
     print("Fin.  -  PROYECTO PESCA WOW por", AUTOR)
 
