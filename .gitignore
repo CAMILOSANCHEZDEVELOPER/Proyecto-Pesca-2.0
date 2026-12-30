@@ -1,0 +1,17 @@
+# Entorno e instalaciones locales (se recrean solos con INICIAR.bat)
+.venv/
+__pycache__/
+*.pyc
+
+# Archivos que dependen de cada PC / de cada sesion (se generan al usar)
+coordenada.txt
+coordenada.txt.tmp
+roi.json
+registro_pesca.csv
+historial.csv
+historial_reportes.csv
+horario.txt
+clicker_auto.log
+frames/
+*.jpg
+*.png
