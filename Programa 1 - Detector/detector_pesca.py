@@ -495,7 +495,7 @@ def main():
     cv2.namedWindow("Ojo+Oido de la IA - Pesca", cv2.WINDOW_NORMAL)
     # ventanas a la IZQUIERDA (panel arriba, ojo debajo) para dejar ver el juego
     cv2.moveWindow(PANEL, 0, 0)
-    cv2.moveWindow("Ojo+Oido de la IA - Pesca", 0, 274)
+    cv2.moveWindow("Ojo+Oido de la IA - Pesca", 0, 392)   # debajo del panel, sin encimar
     top_t = 0.0
 
     if not os.path.exists(CSV_LOG):
