@@ -183,13 +183,14 @@ class CierraEdge(threading.Thread):
     """Cada 3 s cierra Microsoft Edge si esta abierto. Uso pensado: lo dejas
     abierto, cierras AnyDesk y un par de segundos despues este hilo lo cierra
     por ti. Edge corre en integridad normal, asi que NO necesita permisos de
-    administrador. Se enciende/apaga con el boton 'CERRAR Edge' o la tecla 'e'."""
+    administrador. Arranca en OFF: no toca Edge hasta que lo enciendas con el
+    boton 'CERRAR Edge' o la tecla 'e'."""
     _NOWIN = 0x08000000   # CREATE_NO_WINDOW: sin consola parpadeante bajo pythonw
 
     def __init__(self):
         super().__init__(daemon=True)
         self.vivo = True
-        self.on = True
+        self.on = False
 
     def run(self):
         while self.vivo:
