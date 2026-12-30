@@ -30,11 +30,11 @@ Controles (botones del panel o teclado):
 
 import os
 import csv
+import math
 import time
 import json
 import random
 import threading
-import subprocess
 import ctypes
 from ctypes import wintypes
 from collections import deque
@@ -119,13 +119,40 @@ def lanzar_cebo():
     return True
 
 
-def dar_clic(x, y):
-    """Mueve el raton a (x, y) y da UN clic izquierdo. Pixeles reales (DPI-aware)."""
+def mover_humano(x, y):
+    """Lleva el raton hasta (x, y) con una curva y tiempos aleatorios: cada
+    movimiento es distinto (no linea recta, no dos iguales)."""
     u = ctypes.windll.user32
-    u.SetCursorPos(int(x), int(y))
-    time.sleep(0.02)
+    pt = wintypes.POINT()
+    u.GetCursorPos(ctypes.byref(pt))
+    x0, y0 = pt.x, pt.y
+    dist = max(1.0, math.hypot(x - x0, y - y0))
+    pasos = int(min(60, max(12, dist / 12))) + random.randint(-3, 5)
+    pasos = max(8, pasos)
+    # punto de control de una curva Bezier, desviado a un lado al azar
+    mx, my = (x0 + x) / 2.0, (y0 + y) / 2.0
+    desv = dist * random.uniform(0.08, 0.22)
+    ang = math.atan2(y - y0, x - x0) + math.pi / 2 * random.choice((-1, 1))
+    cxp, cyp = mx + math.cos(ang) * desv, my + math.sin(ang) * desv
+    for i in range(1, pasos + 1):
+        t = i / pasos
+        te = t * t * (3 - 2 * t)                 # suavizado (acelera y frena)
+        bx = (1 - te) ** 2 * x0 + 2 * (1 - te) * te * cxp + te ** 2 * x
+        by = (1 - te) ** 2 * y0 + 2 * (1 - te) * te * cyp + te ** 2 * y
+        if i < pasos:                            # pequeno temblor, menos al final
+            bx += random.uniform(-1.2, 1.2)
+            by += random.uniform(-1.2, 1.2)
+        u.SetCursorPos(int(round(bx)), int(round(by)))
+        time.sleep(random.uniform(0.006, 0.018))
+
+
+def dar_clic(x, y):
+    """Se acerca a (x, y) de forma humana y da UN clic izquierdo (DPI-aware)."""
+    mover_humano(x, y)
+    u = ctypes.windll.user32
+    time.sleep(random.uniform(0.03, 0.12))
     u.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
-    time.sleep(0.03)
+    time.sleep(random.uniform(0.04, 0.11))
     u.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
 
 
@@ -179,14 +206,48 @@ def poner_encima(titulo):
 
 
 # ----------------------------------------------- cierra Microsoft Edge
-class CierraEdge(threading.Thread):
-    """Cada 3 s cierra Microsoft Edge si esta abierto. Uso pensado: lo dejas
-    abierto, cierras AnyDesk y un par de segundos despues este hilo lo cierra
-    por ti. Edge corre en integridad normal, asi que NO necesita permisos de
-    administrador. Arranca en OFF: no toca Edge hasta que lo enciendas con el
-    boton 'CERRAR Edge' o la tecla 'e'."""
-    _NOWIN = 0x08000000   # CREATE_NO_WINDOW: sin consola parpadeante bajo pythonw
+def _nombre_proceso(pid):
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, pid)      # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        n = wintypes.DWORD(260)
+        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            return buf.value
+        return ""
+    finally:
+        k.CloseHandle(h)
 
+
+def cerrar_ventanas_edge():
+    """Cierra TODAS las ventanas visibles de Microsoft Edge igual que al pulsar
+    la X (cierre limpio). Asi Edge NO marca 'fallo' ni restaura/acumula ventanas
+    al reabrir, que era lo que dejaba decenas de ventanas. Devuelve cuantas cerro."""
+    u = ctypes.windll.user32
+    CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    cerradas = [0]
+
+    def visita(hwnd, _):
+        if not u.IsWindowVisible(hwnd) or u.GetWindowTextLengthW(hwnd) == 0:
+            return True                         # oculta o sin titulo: de fondo
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _nombre_proceso(pid.value).lower().endswith("msedge.exe"):
+            u.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE (como la X)
+            cerradas[0] += 1
+        return True
+
+    u.EnumWindows(CB(visita), 0)
+    return cerradas[0]
+
+
+class CierraEdge(threading.Thread):
+    """Cada 3 s cierra Microsoft Edge (sus ventanas) si esta abierto. Uso
+    pensado: lo dejas abierto, cierras AnyDesk y un par de segundos despues este
+    hilo lo cierra por ti. No necesita permisos de administrador. Arranca en
+    OFF: no toca Edge hasta que lo enciendas con el boton 'CERRAR Edge' o 'e'."""
     def __init__(self):
         super().__init__(daemon=True)
         self.vivo = True
@@ -196,10 +257,7 @@ class CierraEdge(threading.Thread):
         while self.vivo:
             if self.on:
                 try:
-                    subprocess.run(["taskkill", "/IM", "msedge.exe", "/F", "/T"],
-                                   creationflags=self._NOWIN,
-                                   stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+                    cerrar_ventanas_edge()
                 except Exception:
                     pass
             time.sleep(3.0)
