@@ -319,8 +319,15 @@ def detectar_anzuelo(antes, despues, cfg):
     lo = np.min(antes, axis=0).astype(np.int16)
     hi = np.max(antes, axis=0).astype(np.int16)
     act = np.median(np.stack(despues), axis=0).astype(np.int16)
+    # MODO NOCTURNO: de noche el agua y la boya son mas oscuras y menos rojas;
+    # bajamos los umbrales segun el brillo medio de la escena para no quedarnos
+    # ciegos (de dia brillo ~120+, de noche ~20-60).
+    brillo = float(np.mean(act))
+    f = float(np.clip(brillo / 120.0, 0.4, 1.0))
+    umbral_c = max(6, int(cfg["contraste"] * f))
+    rojo_px = max(8, int(ROJO_PX * f))
     dif = np.maximum(np.maximum(act - hi, lo - act), 0).max(axis=2).astype(np.uint8)
-    mask = (dif > cfg["contraste"]).astype(np.uint8) * 255
+    mask = (dif > umbral_c).astype(np.uint8) * 255
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -337,7 +344,7 @@ def detectar_anzuelo(antes, despues, cfg):
         # mss entrega BGR (R=canal 2). El agua da rojez ~0; la boya, decenas.
         caja = act[y:y + h, x:x + w]
         roj = np.clip(caja[..., 2] - np.maximum(caja[..., 1], caja[..., 0]), 0, None)
-        mask_roj = roj > ROJO_PX
+        mask_roj = roj > rojo_px
         rojos = int(mask_roj.sum())
         if rojos < ROJO_MIN_PX:
             continue                      # sin rojo = ondas/reflejos, NO el cebo
@@ -365,70 +372,84 @@ def confirmar_estable(buf, radio=18, minimo=3):
     return None
 
 
-# ------------------------------------------------- PANEL (interfaz unica)
-PANEL = "PROYECTO PESCA WOW - Panel"
-BTN = {
-    "INICIAR":   (16, 16, 180, 62),
-    "DETENER":   (190, 16, 354, 62),
-    "REINICIAR": (364, 16, 528, 62),
-    "APAGAR":    (538, 16, 704, 62),
-    "AUTO-CLIC": (16, 72, 300, 118),
-    "LANZAR YA": (320, 72, 704, 118),
-    "CERRAR-EDGE": (16, 128, 360, 174),
-}
-COL_FIJO = {"INICIAR": (60, 170, 60), "DETENER": (60, 60, 200),
-            "REINICIAR": (190, 140, 40), "APAGAR": (40, 40, 40),
-            "LANZAR YA": (150, 100, 40)}
-estado_panel = {"accion": None}
+# ------------------------------------------------- PANEL de control (Tkinter)
+# Botones NATIVOS: el clic SIEMPRE llega. El panel viejo era de OpenCV, que
+# recreaba su ventana en cada frame (por eso "revivia" al cerrarla) y perdia
+# los clics de los botones. Cerrar este panel = salir del programa de verdad.
+EYE_WIN = "Ojo+Oido de la IA - Pesca"
 
 
-def mouse_panel(ev, x, y, flags, param):
-    if ev == cv2.EVENT_LBUTTONDOWN:
-        for nombre, (x0, y0, x1, y1) in BTN.items():
-            if x0 <= x <= x1 and y0 <= y <= y1:
-                estado_panel["accion"] = nombre
+class Panel:
+    def __init__(self, est, on_accion, on_toggle_clic, on_toggle_edge, on_cerrar):
+        import tkinter as tk
+        self.est = est
+        self.root = tk.Tk()
+        self.root.title("PROYECTO PESCA WOW - Panel")
+        self.root.configure(bg="#1e1e1e")
+        self.root.geometry("+0+0")
+        self.root.attributes("-topmost", True)
+        self.root.protocol("WM_DELETE_WINDOW", on_cerrar)
 
+        def boton(parent, texto, color, cmd, w=11):
+            return tk.Button(parent, text=texto, command=cmd, width=w,
+                             bg=color, fg="white", activebackground=color,
+                             activeforeground="white", font=("Segoe UI", 11, "bold"),
+                             relief="flat", bd=0, height=2)
 
-def dibujar_panel(st):
-    img = np.full((262, 720, 3), 30, np.uint8)
-    for nombre, (x0, y0, x1, y1) in BTN.items():
-        if nombre == "AUTO-CLIC":
-            col = (60, 170, 60) if st["auto_clic"] else (70, 70, 70)
-            etq = "AUTO-CLIC ON" if st["auto_clic"] else "AUTO-CLIC OFF"
-        elif nombre == "CERRAR-EDGE":
-            col = (60, 170, 60) if st["cerrar_edge"] else (70, 70, 70)
-            etq = ("CERRAR Edge: ON" if st["cerrar_edge"]
-                   else "CERRAR Edge: OFF")
-        else:
-            col, etq = COL_FIJO[nombre], nombre
-        cv2.rectangle(img, (x0, y0), (x1, y1), col, -1)
-        cv2.rectangle(img, (x0, y0), (x1, y1), (230, 230, 230), 1)
-        cv2.putText(img, etq, (x0 + 10, (y0 + y1) // 2 + 6),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
-    est = "ACTIVO" if st["activo"] else "DETENIDO"
-    colest = (60, 220, 60) if st["activo"] else (60, 60, 220)
-    cv2.putText(img, f"Estado: {est}   auto-lanzar: {'ON' if st['auto'] else 'OFF'}"
-                f"   oido: {'ON' if st['oido'] else 'OFF'}   clics: {st['clics']}",
-                (16, 198), cv2.FONT_HERSHEY_SIMPLEX, 0.48, colest, 1)
-    cv2.putText(img, st["linea"], (16, 218),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 215, 255), 1)
-    # medidor de sonido
-    cv2.putText(img, "sonido", (16, 244), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                (255, 180, 0), 1)
-    niv = min(1.0, st["banda"] / 3.0)
-    cv2.rectangle(img, (86, 234), (86 + int(400 * niv), 246), (255, 180, 0), -1)
-    ux = 86 + int(400 * min(1.0, st["umbral"] / 3.0))
-    cv2.line(img, (ux, 230), (ux, 250), (0, 0, 255), 2)
-    cv2.putText(img, f"{AUTOR}", (560, 256), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                (0, 215, 255), 1)
-    return img
+        f1 = tk.Frame(self.root, bg="#1e1e1e"); f1.pack(padx=8, pady=(8, 2), fill="x")
+        boton(f1, "INICIAR", "#2aa52a", lambda: on_accion("INICIAR")).pack(side="left", padx=3)
+        boton(f1, "DETENER", "#c43b3b", lambda: on_accion("DETENER")).pack(side="left", padx=3)
+        boton(f1, "REINICIAR", "#2b7fd4", lambda: on_accion("REINICIAR")).pack(side="left", padx=3)
+        boton(f1, "APAGAR", "#555555", on_cerrar).pack(side="left", padx=3)
 
+        f2 = tk.Frame(self.root, bg="#1e1e1e"); f2.pack(padx=8, pady=2, fill="x")
+        self.b_clic = boton(f2, "AUTO-CLIC: ON", "#2aa52a", on_toggle_clic, w=16)
+        self.b_clic.pack(side="left", padx=3)
+        self.b_edge = boton(f2, "CERRAR Edge: OFF", "#555555", on_toggle_edge, w=18)
+        self.b_edge.pack(side="left", padx=3)
+        boton(f2, "LANZAR YA", "#b5792a", lambda: on_accion("LANZAR"), w=11).pack(side="left", padx=3)
 
-def gtp(win, name, default):
-    try:
-        return cv2.getTrackbarPos(name, win)
-    except Exception:
-        return default
+        self.lbl_estado = tk.Label(self.root, bg="#1e1e1e", fg="#5fd65f",
+                                   font=("Segoe UI", 10, "bold"), anchor="w")
+        self.lbl_estado.pack(padx=10, pady=(6, 0), fill="x")
+        self.lbl_linea = tk.Label(self.root, bg="#1e1e1e", fg="#ffbf00",
+                                  font=("Segoe UI", 10), anchor="w")
+        self.lbl_linea.pack(padx=10, fill="x")
+
+        f3 = tk.Frame(self.root, bg="#1e1e1e"); f3.pack(padx=10, pady=4, fill="x")
+        tk.Label(f3, text="Sensib sonido", bg="#1e1e1e", fg="#8ab4ff",
+                 font=("Segoe UI", 9)).pack(side="left")
+        self.sld_sensib = tk.Scale(f3, from_=20, to=300, orient="horizontal",
+                                   bg="#1e1e1e", fg="white", length=230,
+                                   highlightthickness=0, troughcolor="#333")
+        self.sld_sensib.set(est["sensib"]); self.sld_sensib.pack(side="left", padx=6)
+
+        self.canvas = tk.Canvas(self.root, width=440, height=16, bg="#111",
+                                highlightthickness=0)
+        self.canvas.pack(padx=10, pady=(0, 2))
+        self.barra = self.canvas.create_rectangle(0, 0, 0, 16, fill="#ffb400", width=0)
+        self.marca = self.canvas.create_line(0, 0, 0, 16, fill="#ff2b2b", width=2)
+
+        tk.Label(self.root, text=AUTOR, bg="#1e1e1e", fg="#ffbf00",
+                 font=("Segoe UI", 9)).pack(pady=(0, 6))
+
+    def refrescar(self):
+        e = self.est
+        self.b_clic.config(text="AUTO-CLIC: ON" if e["auto_clic"] else "AUTO-CLIC: OFF",
+                           bg="#2aa52a" if e["auto_clic"] else "#555555")
+        self.b_edge.config(text="CERRAR Edge: ON" if e["cerrar_edge"] else "CERRAR Edge: OFF",
+                           bg="#2aa52a" if e["cerrar_edge"] else "#555555")
+        estado = "ACTIVO" if e["activo"] else "DETENIDO"
+        self.lbl_estado.config(
+            text=f"Estado: {estado}    auto-lanzar: {'ON' if e['auto'] else 'OFF'}"
+                 f"    oido: {'ON' if e['oido'] else 'OFF'}    clics: {e['clics']}",
+            fg="#5fd65f" if e["activo"] else "#ff6b6b")
+        self.lbl_linea.config(text=e["linea"])
+        e["sensib"] = self.sld_sensib.get()
+        niv = min(1.0, e["banda"] / 3.0)
+        self.canvas.coords(self.barra, 0, 0, int(440 * niv), 16)
+        ux = int(440 * min(1.0, e["umbral"] / 3.0))
+        self.canvas.coords(self.marca, ux, 0, ux, 16)
 
 
 def en_horario():
@@ -486,16 +507,10 @@ def main():
         with open(ROI_FILE, "w") as f:
             json.dump(bbox, f)
 
-    cv2.namedWindow(PANEL, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(PANEL, mouse_panel)
-    cv2.createTrackbar("Sensib sonido", PANEL, 90, 300, lambda v: None)
-    cv2.createTrackbar("Contraste ojo", PANEL, 25, 150, lambda v: None)
-    cv2.createTrackbar("Area min", PANEL, 40, 400, lambda v: None)
-    cv2.createTrackbar("Area max", PANEL, 4000, 4000, lambda v: None)
-    cv2.namedWindow("Ojo+Oido de la IA - Pesca", cv2.WINDOW_NORMAL)
-    # ventanas a la IZQUIERDA (panel arriba, ojo debajo) para dejar ver el juego
-    cv2.moveWindow(PANEL, 0, 0)
-    cv2.moveWindow("Ojo+Oido de la IA - Pesca", 0, 392)   # debajo del panel, sin encimar
+    cv2.namedWindow(EYE_WIN, cv2.WINDOW_NORMAL)
+    cv2.moveWindow(EYE_WIN, 0, 392)          # a la izquierda, debajo del panel
+    cv2.imshow(EYE_WIN, np.zeros((bbox["height"], bbox["width"], 3), np.uint8))
+    cv2.waitKey(1)
     top_t = 0.0
 
     if not os.path.exists(CSV_LOG):
@@ -511,26 +526,10 @@ def main():
     cierra_edge = CierraEdge()      # cierra Microsoft Edge cada 3 s
     cierra_edge.start()
 
-    activo = True
-    AUTOCAST = True
-    auto_clic = True
-    estado, t_estado = "lanzar", time.time()
-    coord = None
-    alerta_hasta = 0.0
-    muestra_t = 0.0
-    antes = deque(maxlen=20)
-    despues = deque(maxlen=6)
-    aviso = ""
-    beep_on = True
-    pausado = False
+    est = {"activo": True, "auto": True, "auto_clic": True, "cerrar_edge": False,
+           "accion": None, "parar": False, "oido": False, "clics": 0,
+           "linea": "Arrancando...", "banda": 0.0, "umbral": 0.9, "sensib": 90}
 
-    # auto-clic
-    clic_pending = False
-    clic_at = 0.0
-    clic_xy = None
-    clics = 0
-
-    estables = deque(maxlen=8)
     lanz_sesion = 0
     total_hist, sesiones_hist = cargar_historico()
     periodo = {"inicio": None}
@@ -557,189 +556,245 @@ def main():
         periodo["inicio"] = None
         lanz_sesion = 0
 
-    abrir_periodo()
+    # --------------- BUCLE de pesca (hilo aparte: el panel NUNCA se bloquea,
+    # asi el casteo/clic de ~1 s no congela los botones ni se pierden clics)
+    def bucle():
+        nonlocal lanz_sesion, top_t
+        activo = AUTOCAST = True
+        estado, t_estado = "lanzar", time.time()
+        coord = None
+        alerta_hasta = muestra_t = 0.0
+        antes = deque(maxlen=20)
+        despues = deque(maxlen=6)
+        estables = deque(maxlen=8)
+        aviso = ""
+        beep_on = True
+        pausado = False
+        clic_pending = False
+        clic_at = 0.0
+        clic_xy = None
+        clics = 0
+        bbox2 = dict(bbox)
 
-    while True:
-        acc = estado_panel["accion"]
-        estado_panel["accion"] = None
-        if acc == "INICIAR":
-            activo, AUTOCAST, estado, t_estado = True, True, "lanzar", time.time()
-            abrir_periodo()
-        elif acc == "DETENER":
-            activo = False
-            clic_pending = False
-            cerrar_periodo()
-        elif acc == "REINICIAR":
-            coord, estado, t_estado, activo = None, "lanzar", time.time(), True
-            abrir_periodo()
-        elif acc == "AUTO-CLIC":
-            auto_clic = not auto_clic
-        elif acc == "CERRAR-EDGE":
-            cierra_edge.on = not cierra_edge.on
-        elif acc == "LANZAR YA":
-            if lanzar_cebo():
-                lanz_sesion += 1
-                estado, t_estado, coord = "esperar", time.time(), None
-                estables.clear(); despues.clear()
-        elif acc == "APAGAR":
-            break
+        abrir_periodo()
 
-        oido.umbral = max(0.2, gtp(PANEL, "Sensib sonido", 90) / 100.0)
-        cfg = {"contraste": max(5, gtp(PANEL, "Contraste ojo", 25)),
-               "area_min": max(4, gtp(PANEL, "Area min", 40)),
-               "area_max": max(50, gtp(PANEL, "Area max", 4000))}
+        while not est["parar"]:
+            acc = est["accion"]
+            est["accion"] = None
+            if acc == "INICIAR":
+                activo, AUTOCAST, estado, t_estado = True, True, "lanzar", time.time()
+                abrir_periodo()
+            elif acc == "DETENER":
+                activo = AUTOCAST = False
+                clic_pending = False
+                estado, coord = "lanzar", None
+                antes.clear(); despues.clear(); estables.clear()
+                cerrar_periodo()
+            elif acc == "REINICIAR":
+                coord, estado, t_estado = None, "lanzar", time.time()
+                activo = AUTOCAST = True
+                antes.clear(); despues.clear(); estables.clear()
+                abrir_periodo()
+            elif acc == "LANZAR":
+                if lanzar_cebo():
+                    lanz_sesion += 1
+                    estado, t_estado, coord = "esperar", time.time(), None
+                    estables.clear(); despues.clear()
+            elif acc == "ZONA":
+                nueva = elegir_zona(sct, mon)
+                if nueva:
+                    bbox2 = nueva
+                    with open(ROI_FILE, "w") as f:
+                        json.dump(bbox2, f)
+                    antes.clear(); despues.clear(); estables.clear()
+                    estado, t_estado, coord = "lanzar", time.time(), None
 
-        if not pausado:
-            frame = np.array(sct.grab(bbox))[:, :, :3]
-            vista = frame.copy()
-            ahora = time.time()
-            permitido = activo and en_horario()
+            auto_clic = est["auto_clic"]
+            oido.umbral = max(0.2, est["sensib"] / 100.0)
+            cfg = {"contraste": 25, "area_min": 40, "area_max": 4000}
 
-            muestra = ahora - muestra_t >= MUESTRA_CADA
-            if muestra:
-                muestra_t = ahora
+            if not pausado:
+                frame = np.array(sct.grab(bbox2))[:, :, :3]
+                vista = frame.copy()
+                ahora = time.time()
+                permitido = activo and en_horario()
 
-            if estado == "lanzar":
+                muestra = ahora - muestra_t >= MUESTRA_CADA
                 if muestra:
-                    antes.append(frame.copy())
-                if permitido and len(antes) >= 12 and ahora >= t_estado:
-                    if not AUTOCAST or lanzar_cebo():
-                        aviso = ""
-                        if AUTOCAST:
-                            lanz_sesion += 1
-                        estado, t_estado, coord = "esperar", time.time(), None
-                        estables.clear(); despues.clear()
-                    else:
-                        aviso = "sin_juego"
-                        t_estado = ahora + 5
+                    muestra_t = ahora
 
-            elif estado == "esperar":
-                pasado = ahora - t_estado
-                # SIGUE la boya en tiempo real (deriva con el agua): la coordenada
-                # se actualiza cada muestra para que el clic caiga donde ESTA.
-                if muestra and pasado > 2.0 and len(antes) >= 12:
-                    despues.append(frame.copy())
-                    if len(despues) == despues.maxlen:
-                        center, caja = detectar_anzuelo(antes, despues, cfg)
-                        estables.append(center)
-                        firme = confirmar_estable(estables)
-                        if firme is not None:
-                            nueva = (bbox["left"] + firme[0], bbox["top"] + firme[1])
-                            if coord is None:
-                                registrar("cebo_cayo", *nueva)
-                            coord = nueva
+                if estado == "lanzar":
+                    if muestra:
+                        antes.append(frame.copy())
+                    if permitido and len(antes) >= 12 and ahora >= t_estado:
+                        if not AUTOCAST or lanzar_cebo():
+                            aviso = ""
+                            if AUTOCAST:
+                                lanz_sesion += 1
+                            estado, t_estado, coord = "esperar", time.time(), None
+                            estables.clear(); despues.clear()
+                        else:
+                            aviso = "sin_juego"
+                            t_estado = ahora + 5
 
-                if activo and oido.mordida_t > t_estado + SORDO_TRAS_LANZAR:
-                    estado, t_estado = "mordida", ahora
-                    alerta_hasta = ahora + ESPERA_TRAS_MORDIDA
-                    beep_async(beep_on)
-                    registrar("mordida", *(coord or ("", "")))
-                    print("[OIDO] MORDIDA")
-                    # programa el AUTO-CLIC con retardo humano, sobre la boya
-                    if auto_clic and coord is not None:
-                        clic_pending = True
-                        clic_xy = coord
-                        clic_at = ahora + random.uniform(*RETARDO_CLIC)
-                elif pasado > DURACION_TIRADA:
+                elif estado == "esperar":
+                    pasado = ahora - t_estado
+                    # SIGUE la boya en tiempo real (deriva con el agua)
+                    if muestra and pasado > 2.0 and len(antes) >= 12:
+                        despues.append(frame.copy())
+                        if len(despues) == despues.maxlen:
+                            center, caja = detectar_anzuelo(antes, despues, cfg)
+                            estables.append(center)
+                            firme = confirmar_estable(estables)
+                            if firme is not None:
+                                nueva = (bbox2["left"] + firme[0], bbox2["top"] + firme[1])
+                                if coord is None:
+                                    registrar("cebo_cayo", *nueva)
+                                coord = nueva
+
+                    if activo and oido.mordida_t > t_estado + SORDO_TRAS_LANZAR:
+                        estado, t_estado = "mordida", ahora
+                        alerta_hasta = ahora + ESPERA_TRAS_MORDIDA
+                        beep_async(beep_on)
+                        registrar("mordida", *(coord or ("", "")))
+                        print("[OIDO] MORDIDA")
+                        if auto_clic and coord is not None:
+                            clic_pending = True
+                            clic_xy = coord
+                            clic_at = ahora + random.uniform(*RETARDO_CLIC)
+                    elif pasado > DURACION_TIRADA:
+                        estado, t_estado, coord = "lanzar", ahora, None
+                        antes.clear()
+
+                elif estado == "mordida" and ahora > alerta_hasta:
                     estado, t_estado, coord = "lanzar", ahora, None
+                    clic_pending = False
                     antes.clear()
 
-            elif estado == "mordida" and ahora > alerta_hasta:
-                estado, t_estado, coord = "lanzar", ahora, None
-                clic_pending = False
-                antes.clear()
+                # --- ejecutar el auto-clic pendiente (solo si sigue activo) ---
+                if clic_pending and time.time() >= clic_at:
+                    if activo:
+                        dar_clic(*clic_xy)
+                        clics += 1
+                        print(f"[clic] {clic_xy}  (#{clics})")
+                    clic_pending = False
 
-            # --- ejecutar el auto-clic pendiente ---
-            if clic_pending and time.time() >= clic_at:
-                dar_clic(*clic_xy)
-                clics += 1
-                clic_pending = False
-                print(f"[clic] {clic_xy}  (#{clics})")
+                # --- dibujo del ojo ---
+                if coord is not None:
+                    cv2.circle(vista, (coord[0] - bbox2["left"], coord[1] - bbox2["top"]),
+                               14, (0, 230, 0), 2)
+                    cv2.putText(vista, f"cebo: {coord}", (8, 22),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 230, 0), 1)
+                else:
+                    cv2.putText(vista, "buscando boya...", (8, 22),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
+                if ahora < alerta_hasta:
+                    if int(ahora * 6) % 2 == 0:
+                        cv2.rectangle(vista, (2, 2), (vista.shape[1] - 2,
+                                      vista.shape[0] - 2), (0, 0, 255), 8)
+                    cv2.putText(vista, "MORDIDA!", (8, vista.shape[0] - 14),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                cv2.putText(vista, f"PROYECTO PESCA WOW - {AUTOR}", (8, vista.shape[0] - 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 215, 255), 1)
+                try:
+                    cv2.imshow(EYE_WIN, vista)
+                except Exception:
+                    pass
 
-            # --- dibujo del ojo ---
-            if coord is not None:
-                cv2.circle(vista, (coord[0] - bbox["left"], coord[1] - bbox["top"]),
-                           14, (0, 230, 0), 2)
-                cv2.putText(vista, f"cebo: {coord}", (8, 22),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 230, 0), 1)
+            # --- linea de estado para el panel ---
+            if not activo:
+                linea = "DETENIDO - pulsa INICIAR"
+            elif aviso == "sin_juego":
+                linea = "No encuentro WoW al frente (abrelo)"
+            elif estado == "mordida":
+                linea = f">>> MORDIDA  clic en {coord}" if coord else ">>> MORDIDA"
+            elif estado == "lanzar":
+                linea = "Preparando lanzamiento..."
+            elif coord is not None:
+                linea = f"Cebo en {coord}  (esperando mordida)"
             else:
-                cv2.putText(vista, "buscando boya...", (8, 22),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
-            if ahora < alerta_hasta:
-                if int(ahora * 6) % 2 == 0:
-                    cv2.rectangle(vista, (2, 2), (vista.shape[1] - 2,
-                                  vista.shape[0] - 2), (0, 0, 255), 8)
-                cv2.putText(vista, "MORDIDA!", (8, vista.shape[0] - 14),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-            cv2.putText(vista, f"PROYECTO PESCA WOW - {AUTOR}", (8, vista.shape[0] - 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 215, 255), 1)
+                linea = "Buscando la boya..."
+
+            est["activo"] = activo; est["auto"] = AUTOCAST
+            est["clics"] = clics; est["linea"] = linea
+            est["banda"] = oido.band; est["umbral"] = oido.umbral
+            est["oido"] = oido.ok
+
+            # mantener el OJO siempre encima del juego (cada 3 s basta)
+            if time.time() - top_t > 3.0:
+                poner_encima(EYE_WIN)
+                top_t = time.time()
+
+            t = cv2.waitKey(1) & 0xFF
+            if t in (ord('q'), 27):
+                est["parar"] = True
+            elif t == ord(' '):
+                AUTOCAST = not AUTOCAST
+            elif t == ord('k'):
+                est["auto_clic"] = not est["auto_clic"]
+            elif t == ord('e'):
+                est["cerrar_edge"] = not est["cerrar_edge"]
+                cierra_edge.on = est["cerrar_edge"]
+            elif t == ord('c'):
+                if lanzar_cebo():
+                    lanz_sesion += 1
+                    estado, t_estado, coord = "esperar", time.time(), None
+                    estables.clear(); despues.clear()
+            elif t == ord('w'):
+                antes.clear()
+            elif t == ord('r'):
+                est["accion"] = "ZONA"
+            elif t == ord('p'):
+                pausado = not pausado
+            elif t == ord('b'):
+                beep_on = not beep_on
+
+            # el usuario cerro la ventana del OJO -> salir de todo
             try:
-                cv2.imshow("Ojo+Oido de la IA - Pesca", vista)
+                if cv2.getWindowProperty(EYE_WIN, cv2.WND_PROP_VISIBLE) < 1:
+                    est["parar"] = True
             except Exception:
                 pass
 
-        # --- linea de estado para el panel ---
-        if not activo:
-            linea = "DETENIDO - pulsa INICIAR"
-        elif aviso == "sin_juego":
-            linea = "No encuentro WoW al frente (abrelo)"
-        elif estado == "mordida":
-            linea = f">>> MORDIDA  clic en {coord}" if coord else ">>> MORDIDA"
-        elif estado == "lanzar":
-            linea = "Preparando lanzamiento..."
-        elif coord is not None:
-            linea = f"Cebo en {coord}  (esperando mordida)"
-        else:
-            linea = "Buscando la boya..."
-
-        st = {"activo": activo, "auto": AUTOCAST, "auto_clic": auto_clic,
-              "oido": oido.ok, "clics": clics, "banda": oido.band,
-              "umbral": oido.umbral, "linea": linea, "cerrar_edge": cierra_edge.on}
+        cerrar_periodo()
+        oido.parar()
+        cierra_edge.parar()
         try:
-            cv2.imshow(PANEL, dibujar_panel(st))
+            cv2.destroyAllWindows()
+            cv2.waitKey(1)
         except Exception:
             pass
+        print("Fin.  -  PROYECTO PESCA WOW por", AUTOR)
 
-        # mantener ambas ventanas SIEMPRE encima del juego (cada 3 s basta)
-        if time.time() - top_t > 3.0:
-            poner_encima(PANEL)
-            poner_encima("Ojo+Oido de la IA - Pesca")
-            top_t = time.time()
+    # --------------- PANEL de control (hilo principal, botones nativos)
+    def on_accion(a):
+        est["accion"] = a
 
-        t = cv2.waitKey(1) & 0xFF
-        if t in (ord('q'), 27):
-            break
-        elif t == ord(' '):
-            AUTOCAST = not AUTOCAST
-        elif t == ord('k'):
-            auto_clic = not auto_clic
-        elif t == ord('e'):
-            cierra_edge.on = not cierra_edge.on
-        elif t == ord('c'):
-            if lanzar_cebo():
-                lanz_sesion += 1
-                estado, t_estado, coord = "esperar", time.time(), None
-                estables.clear(); despues.clear()
-        elif t == ord('w'):
-            antes.clear()
-        elif t == ord('r'):
-            nueva = elegir_zona(sct, mon)
-            if nueva:
-                bbox = nueva
-                with open(ROI_FILE, "w") as f:
-                    json.dump(bbox, f)
-                antes.clear(); despues.clear(); estables.clear()
-                estado, t_estado, coord = "lanzar", time.time(), None
-        elif t == ord('p'):
-            pausado = not pausado
-        elif t == ord('b'):
-            beep_on = not beep_on
+    def on_toggle_clic():
+        est["auto_clic"] = not est["auto_clic"]
 
-    cerrar_periodo()
-    oido.parar()
-    cierra_edge.parar()
-    cv2.destroyAllWindows()
-    print("Fin.  -  PROYECTO PESCA WOW por", AUTOR)
+    def on_toggle_edge():
+        est["cerrar_edge"] = not est["cerrar_edge"]
+        cierra_edge.on = est["cerrar_edge"]
+
+    def on_cerrar():
+        est["parar"] = True
+
+    panel = Panel(est, on_accion, on_toggle_clic, on_toggle_edge, on_cerrar)
+    hilo = threading.Thread(target=bucle, daemon=True)
+    hilo.start()
+
+    def tic():
+        panel.refrescar()
+        if est["parar"] and not hilo.is_alive():
+            panel.root.destroy()
+            return
+        panel.root.after(100, tic)
+
+    panel.root.after(100, tic)
+    panel.root.mainloop()
+    est["parar"] = True
+    hilo.join(timeout=3.0)
 
 
 if __name__ == "__main__":
